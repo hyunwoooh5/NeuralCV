@@ -18,7 +18,7 @@ typedef std::complex<double> dcomp;
 const dcomp I(0, 1);
 const double PI = std::atan(1.0) * 4;
 
-mc::Random random;
+mc::Random rng;
 
 // Functions
 struct Index
@@ -32,6 +32,7 @@ struct params
     int nt, dof;
     double E_C, E_J, t, dt, delta;
     double C;
+    double k_self, j_site;
 
     int n_decor, n_thermal, n_conf;
 };
@@ -92,49 +93,26 @@ double Action(Eigen::ArrayXd &A, int n, params &p)
 }
 
 
-// Evaluate the terms in the action that depend on phase component n.
-double Action_Local(Eigen::ArrayXd &A, int n, params &p)
+// Compute the exact O(1) action change for updating A[n] by step.
+inline double Delta_Action(const Eigen::ArrayXd &A, int n, double step, const params &p)
 {
-    /*
-    struct Index idx;
-    idx = Idx_inv(n, p.nx);
+    const int prev = (n == 0) ? (p.dof - 1) : (n - 1);
+    const int next = (n + 1 == p.dof) ? 0 : (n + 1);
+    const double old_val = A[n];
+    const double new_val = old_val + step;
 
-    int idx_mt, idx_mx, idx_pt, idx_px;
-    double pot, kint, kinx;
-
-    idx_mt = Idx((idx.x0 - 1 + p.nt) % p.nt, idx.x1, p.nt, p.nx);
-    idx_mx = Idx(idx.x0, (idx.x1 - 1 + p.nx) % p.nx, p.nt, p.nx);
-    idx_pt = Idx((idx.x0 + 1) % p.nt, idx.x1, p.nt, p.nx);
-    idx_px = Idx(idx.x0, (idx.x1 + 1) % p.nx, p.nt, p.nx);
-
-    pot = p.m2 / 2.0 * pow(A[n], 2) + p.lamda / 24. * pow(A[n], 4);
-    kint = (pow(A[idx_pt] - A[n], 2) + pow(A[idx_mt] - A[n], 2)) / 2.0;
-    kinx = (pow(A[idx_px] - A[n], 2) + pow(A[idx_mx] - A[n], 2)) / 2.0;
-    */
-
-    double pot, kin;
-
-    kin = 1.0/8.0 * p.C * ( pow( A[(n+1)%p.dof] - A[n], 2) + pow( A[(n-1 + p.dof)%p.dof] - A[n], 2) )/ p.dt;
-    pot = -p.E_J * std::cos(A[n]) * p.dt;
-
-    return kin + pot;
+    return step * p.k_self * (new_val + old_val - A[prev] - A[next])
+           - p.j_site * (std::cos(new_val) - std::cos(old_val));
 }
 
-
-// Propose and accept/reject a local phase change at component n.
-Eigen::ArrayXd Metropolis(Eigen::ArrayXd &A, int n, params &p)
+// Propose and accept/reject an in-place local phase change at component n.
+inline void Metropolis(Eigen::ArrayXd &A, int n, params &p)
 {
-    Eigen::ArrayXd A_new = A;
-    A_new[n] += p.delta * random.proposal();
-    double dS = Action_Local(A_new, n, p) - Action_Local(A, n, p);
-
-    if (random.accept(dS))
+    const double step = p.delta * rng.proposal();
+    const double dS = Delta_Action(A, n, step, p);
+    if (rng.accept(dS))
     {
-        return A_new;
-    }
-    else
-    {
-        return A;
+        A[n] += step;
     }
 }
 
@@ -145,15 +123,15 @@ Eigen::MatrixXd Sweep(Eigen::ArrayXd &A, params &p)
 }
 
 // Apply the configured number of thermalization sweeps to the phase state.
-Eigen::ArrayXd Thermalization(Eigen::ArrayXd &A, params &p)
+void Thermalization(Eigen::ArrayXd &A, params &p)
 {
-    return mc::thermalize(A, p, p.dof, p.n_thermal, Metropolis);
+    mc::thermalize(A, p, p.dof, p.n_thermal, Metropolis);
 }
 
 // Tune the proposal width until the measured acceptance fraction is in range.
-Eigen::ArrayXd Calibrate(Eigen::ArrayXd &A, params &p)
+void Calibrate(Eigen::ArrayXd &A, params &p)
 {
-    return mc::calibrate(A, p, p.dof, Metropolis, random);
+    mc::calibrate(A, p, p.dof, Metropolis, rng);
 }
 
 // Parse transmon parameters and write a binary configuration file.
@@ -180,7 +158,9 @@ int main(int argc, char **argv)
     p.E_J *= 2 * PI * 1e9;
     p.dt = 1e-9 * p.t / p.nt;
     p.C = 1. / (2. * p.E_C);
-    random.reseed(seed);
+    p.k_self = p.C / (4.0 * p.dt);
+    p.j_site = p.E_J * p.dt;
+    rng.reseed(seed);
 
     Eigen::ArrayXd configuration = Eigen::ArrayXd::Zero(p.dof); // Cold start
 

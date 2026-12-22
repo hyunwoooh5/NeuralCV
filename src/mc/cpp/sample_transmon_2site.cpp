@@ -25,6 +25,7 @@ struct params
     int nt, dof;
     double E_C1, E_J1, E_C2, E_J2, E_CC, t, dt, delta;
     double C1, C2, CC;
+    double k1_self, k2_self, k_coup, j1, j2;
 
     int n_decor, n_thermal, n_conf;
 };
@@ -71,43 +72,35 @@ double Action(Eigen::ArrayXd &A, params &p)
     return kin / (8.0 * p.dt) + pot;
 }
 
-// Evaluate the potential and two neighboring temporal links affected at n.
-double Action_Local(Eigen::ArrayXd &A, int n, params &p)
+// Compute the exact O(1) action change for updating A[n] by step.
+inline double Delta_Action(const Eigen::ArrayXd &A, int n, double step, const params &p)
 {
-    const Index idx = Idx_inv(n);
-    const int previous = (idx.t - 1 + p.nt) % p.nt;
-    const int next = (idx.t + 1) % p.nt;
+    const int t = n >> 1;
+    const int site = n & 1;
+    const int other = site ^ 1;
+    const int prev = (t == 0) ? (p.nt - 1) : (t - 1);
+    const int next = (t + 1 == p.nt) ? 0 : (t + 1);
 
-    const double forward1 = A[Idx(next, 0, p.nt)] - A[Idx(idx.t, 0, p.nt)];
-    const double forward2 = A[Idx(next, 1, p.nt)] - A[Idx(idx.t, 1, p.nt)];
-    const double backward1 = A[Idx(idx.t, 0, p.nt)] - A[Idx(previous, 0, p.nt)];
-    const double backward2 = A[Idx(idx.t, 1, p.nt)] - A[Idx(previous, 1, p.nt)];
+    const double old_val = A[n];
+    const double new_val = old_val + step;
+    const double sum_self_nb = A[2 * prev + site] + A[2 * next + site];
+    const double lap_other = A[2 * prev + other] + A[2 * next + other] - 2.0 * A[2 * t + other];
 
-    const double kin = p.C1 * (forward1 * forward1 + backward1 * backward1)
-                       + p.C2 * (forward2 * forward2 + backward2 * backward2)
-                       + p.CC * ((forward1 - forward2) * (forward1 - forward2)
-                                 + (backward1 - backward2) * (backward1 - backward2));
-    const double E_J = idx.site == 0 ? p.E_J1 : p.E_J2;
-    const double pot = -E_J * std::cos(A[n]) * p.dt;
+    const double k_self = (site == 0) ? p.k1_self : p.k2_self;
+    const double j_site = (site == 0) ? p.j1 : p.j2;
 
-    return kin / (8.0 * p.dt) + pot;
+    return step * (k_self * (new_val + old_val - sum_self_nb) + p.k_coup * lap_other)
+           - j_site * (std::cos(new_val) - std::cos(old_val));
 }
 
-
-// Propose and accept/reject a local phase change at component n.
-Eigen::ArrayXd Metropolis(Eigen::ArrayXd &A, int n, params &p)
+// Propose and accept/reject an in-place local phase change at component n.
+inline void Metropolis(Eigen::ArrayXd &A, int n, params &p)
 {
-    Eigen::ArrayXd A_new = A;
-    A_new[n] += p.delta * rng.proposal();
-    double dS = Action_Local(A_new, n, p) - Action_Local(A, n, p);
-
+    const double step = p.delta * rng.proposal();
+    const double dS = Delta_Action(A, n, step, p);
     if (rng.accept(dS))
     {
-        return A_new;
-    }
-    else
-    {
-        return A;
+        A[n] += step;
     }
 }
 
@@ -118,15 +111,15 @@ Eigen::MatrixXd Sweep(Eigen::ArrayXd &A, params &p)
 }
 
 // Apply the configured number of thermalization sweeps to the phase state.
-Eigen::ArrayXd Thermalization(Eigen::ArrayXd &A, params &p)
+void Thermalization(Eigen::ArrayXd &A, params &p)
 {
-    return mc::thermalize(A, p, p.dof, p.n_thermal, Metropolis);
+    mc::thermalize(A, p, p.dof, p.n_thermal, Metropolis);
 }
 
 // Tune the proposal width until the measured acceptance fraction is in range.
-Eigen::ArrayXd Calibrate(Eigen::ArrayXd &A, params &p)
+void Calibrate(Eigen::ArrayXd &A, params &p)
 {
-    return mc::calibrate(A, p, p.dof, Metropolis, rng);
+    mc::calibrate(A, p, p.dof, Metropolis, rng);
 }
 
 // Parse transmon parameters and write a binary configuration file.
@@ -167,6 +160,11 @@ int main(int argc, char **argv)
     p.C1 = 1. / (2. * p.E_C1);
     p.C2 = 1. / (2. * p.E_C2);
     p.CC = 1. / (2. * p.E_CC);
+    p.k1_self = (p.C1 + p.CC) / (4.0 * p.dt);
+    p.k2_self = (p.C2 + p.CC) / (4.0 * p.dt);
+    p.k_coup = p.CC / (4.0 * p.dt);
+    p.j1 = p.E_J1 * p.dt;
+    p.j2 = p.E_J2 * p.dt;
     rng.reseed(seed);
 
     Eigen::ArrayXd configuration = Eigen::ArrayXd::Zero(p.dof); // Cold start

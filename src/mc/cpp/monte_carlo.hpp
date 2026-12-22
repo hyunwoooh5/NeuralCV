@@ -7,6 +7,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <type_traits>
 
 namespace mc
 {
@@ -72,6 +73,29 @@ private:
     int accepted_;
 };
 
+namespace detail
+{
+template <typename State, typename Params, typename Update>
+inline void apply_update_impl(State &state, int site, Params &params, Update update, std::true_type)
+{
+    update(state, site, params);
+}
+
+template <typename State, typename Params, typename Update>
+inline void apply_update_impl(State &state, int site, Params &params, Update update, std::false_type)
+{
+    state = update(state, site, params);
+}
+
+template <typename State, typename Params, typename Update>
+inline void apply_update(State &state, int site, Params &params, Update update)
+{
+    apply_update_impl(
+        state, site, params, update,
+        std::is_void<decltype(update(state, site, params))>());
+}
+} // namespace detail
+
 template <typename State, typename Params, typename Update>
 Eigen::MatrixXd sweep(State &state, Params &params, int decorrelation_sweeps, Update update)
 {
@@ -82,7 +106,7 @@ Eigen::MatrixXd sweep(State &state, Params &params, int decorrelation_sweeps, Up
         {
             for (int site = 0; site < params.dof; ++site)
             {
-                state = update(state, site, params);
+                detail::apply_update(state, site, params, update);
             }
         }
         samples.col(sample) = state;
@@ -97,7 +121,7 @@ State thermalize(State &state, Params &params, int dof, int thermalization_sweep
     {
         for (int site = 0; site < dof; ++site)
         {
-            state = update(state, site, params);
+            detail::apply_update(state, site, params, update);
         }
     }
     return state;
@@ -114,7 +138,7 @@ State calibrate(State &state, Params &params, int dof, Update update, Random &ra
         {
             for (int site = 0; site < dof; ++site)
             {
-                state = update(state, site, params);
+                detail::apply_update(state, site, params, update);
             }
         }
         ratio = static_cast<double>(random.accepted()) / (dof * 10);
